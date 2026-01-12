@@ -1,0 +1,68 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+ENV/
+.env
+
+# Flask
+instance/
+.webassets-cache
+*.sqlite
+*.db
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# Project specific
+
+static/selfies/
+static/qrcodes/
+static/faces/
+
+# Images
+static/**/*.jpg
+static/**/*.jpeg
+static/**/*.png
+static/**/*.gif
+static/**/*.bmp
+static/**/*.tiff
+static/**/*.svg
+static/uploads/
+static/img/
+static/selfies
+static/qrcodes/
+static/faces/
+static/uploads/
+
+# OS specific
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Logs
+*.log
+logs/

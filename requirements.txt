@@ -1,0 +1,26 @@
+# requirements.txt
+
+# For the Flask web application (app.py)
+Flask==3.0.3
+
+# For the Telegram bot (telegram_bot.py)
+python-telegram-bot==21.0.1
+
+# HTTP client used by python-telegram-bot and checked in the runner script
+httpx==0.27.0
+
+# Exponential backoff library, checked in the runner script
+backoff==2.2.1
+
+# Core face recognition and analysis library (face_engine.py)
+# This will automatically install dependencies like numpy, tensorflow, and opencv-python
+deepface==0.0.79
+
+# For image processing and manipulation
+Pillow==10.3.0
+
+# For machine learning tasks like clustering (face_engine.py)
+scikit-learn==1.5.0
+
+# For loading environment variables from a .env file (simple_bot_runner.py)
+python-dotenv==1.0.1

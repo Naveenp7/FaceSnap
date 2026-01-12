@@ -1,0 +1,560 @@
+import logging
+import os
+import sqlite3
+import uuid
+import asyncio
+from datetime import datetime
+import json
+import threading
+import time
+from collections import deque
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, CallbackContext, ConversationHandler
+from face_engine import FaceEngine
+from config import TELEGRAM_BOT_TOKEN, DATABASE_PATH, SELFIES_FOLDER
+
+# Configure logging
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Define conversation states
+NAME, CONTACT, PHOTO, PROCESSING = range(4)
+
+class SimpleProcessingQueue:
+    """Simple queue system to handle concurrent users"""
+    
+    def __init__(self, max_concurrent=2):
+        self.queue = deque()
+        self.processing = set()
+        self.max_concurrent = max_concurrent
+        self.lock = threading.Lock()
+    
+    def add_user(self, user_id):
+        """Add user to queue if not already processing"""
+        with self.lock:
+            if user_id in self.processing:
+                return False, 0  # Already processing
+            
+            if user_id in self.queue:
+                return False, list(self.queue).index(user_id) + 1  # Already in queue
+            
+            self.queue.append(user_id)
+            return True, len(self.queue)
+    
+    def start_processing(self, user_id):
+        """Move user from queue to processing if slot available"""
+        with self.lock:
+            if len(self.processing) >= self.max_concurrent:
+                return False
+            
+            if user_id in self.queue:
+                self.queue.remove(user_id)
+            
+            self.processing.add(user_id)
+            return True
+    
+    def finish_processing(self, user_id):
+        """Remove user from processing"""
+        with self.lock:
+            self.processing.discard(user_id)
+    
+    def get_position(self, user_id):
+        """Get user's position in queue"""
+        with self.lock:
+            if user_id in self.processing:
+                return 0  # Currently processing
+            
+            if user_id in self.queue:
+                return list(self.queue).index(user_id) + 1
+            
+            return None  # Not in queue
+
+# Global processing queue
+processing_queue = SimpleProcessingQueue(max_concurrent=2)
+
+class FaceSnapBot:
+    def __init__(self, token):
+        self.token = token
+        self.application = ApplicationBuilder().token(token).connect_timeout(20.0).read_timeout(20.0).build()
+        
+        # Add conversation handler
+        conv_handler = ConversationHandler(
+            entry_points=[
+                CommandHandler('start', self.start),
+                MessageHandler(filters.Regex('^(hi|hello|hey)$'), self.start)
+            ],
+            states={
+                NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.name)],
+                CONTACT: [MessageHandler(filters.CONTACT, self.contact)],
+                PHOTO: [MessageHandler(filters.PHOTO, self.photo)],
+                PROCESSING: [MessageHandler(filters.TEXT, self.processing)],
+            },
+            fallbacks=[CommandHandler('cancel', self.cancel)],
+            per_user=True
+        )
+        
+        self.application.add_handler(conv_handler)
+        self.application.add_handler(CommandHandler('queue', self.check_queue))
+        self.application.add_handler(CommandHandler('help', self.help_command))
+        self.application.add_error_handler(self.error_handler)
+    
+    async def start(self, update: Update, context: CallbackContext) -> int:
+        """Start the conversation"""
+        user = update.effective_user
+        position = processing_queue.get_position(user.id)
+        
+        if position is not None:
+            if position == 0:
+                await update.message.reply_text(
+                    "You already have a request being processed. Please wait for it to complete."
+                )
+            else:
+                await update.message.reply_text(
+                    f"You're already in queue at position {position}. Please wait your turn."
+                )
+            return ConversationHandler.END
+        
+        await update.message.reply_text(
+            f'Hi {user.first_name}! I\'m the FaceSnap verification bot.\n'
+            'I can help you find your photos from events you\'ve attended.\n'
+            'Please tell me your name to get started.'
+        )
+        return NAME
+    
+    async def help_command(self, update: Update, context: CallbackContext):
+        """Send help message"""
+        help_text = (
+            "FaceSnap Bot Help\n\n"
+            "Commands:\n"
+            "/start - Begin face verification\n"
+            "/queue - Check queue position\n"
+            "/cancel - Cancel operation\n"
+            "/help - Show this help\n\n"
+            "Process:\n"
+            "1. Send your name\n"
+            "2. Share contact\n"
+            "3. Send clear selfie\n"
+            "4. Wait for results\n\n"
+            "Tips:\n"
+            "- Face camera directly\n"
+            "- Good lighting\n"
+            "- No sunglasses/masks"
+        )
+        await update.message.reply_text(help_text)
+    
+    async def name(self, update: Update, context: CallbackContext) -> int:
+        """Handle name input"""
+        user_name = update.message.text.strip()
+        if len(user_name) < 2:
+            await update.message.reply_text("Please provide a valid name (at least 2 characters).")
+            return NAME
+        
+        context.user_data['name'] = user_name
+        await update.message.reply_text(
+            f'Thanks, {user_name}! Please share your contact for verification.',
+            reply_markup=ReplyKeyboardMarkup(
+                [[KeyboardButton("Share Contact", request_contact=True)]],
+                one_time_keyboard=True,
+                resize_keyboard=True
+            )
+        )
+        return CONTACT
+    
+    async def contact(self, update: Update, context: CallbackContext) -> int:
+        """Handle contact sharing"""
+        contact = update.message.contact
+        context.user_data['phone'] = contact.phone_number
+        
+        await update.message.reply_text(
+            'Perfect! Now please send me a clear selfie photo.\n\n'
+            'Tips for best results:\n'
+            '• Face the camera directly\n'
+            '• Ensure good lighting\n'
+            '• Remove sunglasses/masks if possible',
+            reply_markup=ReplyKeyboardRemove()
+        )
+        return PHOTO
+    
+    async def photo(self, update: Update, context: CallbackContext) -> int:
+        """Handle selfie photo"""
+        user = update.effective_user
+        
+        try:
+            # Add to queue
+            added, position = processing_queue.add_user(user.id)
+            
+            if not added:
+                if position == 0:
+                    await update.message.reply_text("You already have a request being processed.")
+                else:
+                    await update.message.reply_text(f"You're already in queue at position {position}.")
+                return ConversationHandler.END
+            
+            # Download photo
+            photo_file = await update.message.photo[-1].get_file()
+            selfie_dir = os.path.join(SELFIES_FOLDER, 'telegram')
+            os.makedirs(selfie_dir, exist_ok=True)
+            
+            selfie_filename = f"{uuid.uuid4()}.jpg"
+            selfie_path = os.path.join(selfie_dir, selfie_filename)
+            await photo_file.download_to_drive(selfie_path)
+            
+            context.user_data['selfie_path'] = selfie_path
+            
+            if position > 2:
+                await update.message.reply_text(
+                    f"You're in queue at position {position}. "
+                    f"Estimated wait: {(position-1)*2} minutes. "
+                    f"I'll notify you when it's your turn."
+                )
+            else:
+                await update.message.reply_text("Processing your photo... Please wait.")
+            
+            # Start processing in background
+            asyncio.create_task(self._process_when_ready(update, context, user.id))
+            
+            return PROCESSING
+            
+        except Exception as e:
+            logger.error(f"Error handling photo from user {user.id}: {e}")
+            await update.message.reply_text(
+                "Sorry, there was an error processing your photo. Please try again."
+            )
+            return ConversationHandler.END
+    
+    async def _process_when_ready(self, update: Update, context: CallbackContext, user_id: int):
+        """Wait for processing slot and then process the request"""
+        # Wait for processing slot
+        while not processing_queue.start_processing(user_id):
+            await asyncio.sleep(5)  # Check every 5 seconds
+        
+        try:
+            await update.message.reply_text("Your turn! Processing your photo now...")
+            await self._process_user_request(update, context, user_id)
+        finally:
+            # Ensure the conversation is ended after processing
+            await self._end_conversation(update, context)
+
+    async def _end_conversation(self, update: Update, context: CallbackContext) -> int:
+        """Ends the conversation for the user and removes them from the processing queue."""
+        user_id = update.effective_user.id
+        processing_queue.finish_processing(user_id)
+        return ConversationHandler.END
+    
+    async def _process_user_request(self, update: Update, context: CallbackContext, user_id: int):
+        """Process the face recognition request"""
+        try:
+            selfie_path = context.user_data.get('selfie_path')
+            if not selfie_path:
+                await update.message.reply_text("Error: Selfie path not found.")
+                return
+            
+            # Initialize face engine
+            face_engine = FaceEngine(DATABASE_PATH)
+            
+            # Get database connection
+            db = sqlite3.connect(DATABASE_PATH)
+            db.row_factory = sqlite3.Row
+            cursor = db.cursor()
+            
+            # Get all events
+            cursor.execute('SELECT id, name FROM events')
+            events = cursor.fetchall()
+            
+            matches_found = False
+            matched_events = []
+            
+            for event in events:
+                event_id = event['id']
+                event_name = event['name']
+                
+                try:
+                    # Verify the user's face
+                    verification_result = face_engine.verify_user(selfie_path, event_id)
+                    
+                    if verification_result['success']:
+                        cluster_id = verification_result['cluster_id']
+                        confidence = verification_result['confidence']
+                        
+                        # Get total count of matched images
+                        cursor.execute(
+                            "SELECT COUNT(*) as total FROM face_crops WHERE cluster_id = ?",
+                            (cluster_id,)
+                        )
+                        total_images = cursor.fetchone()['total']
+                        
+                        await update.message.reply_text(
+                            f'Match found in event: {event_name} with {confidence:.1%} confidence!\n'
+                            f'Found {total_images} photos. Preparing to send them...'
+                        )
+                        
+                        # Send the matched images
+                        await self._send_matched_images(update, context, event_id, cluster_id, db)
+                        
+                        # Log the access
+                        self._log_telegram_access(user_id, event_id, cluster_id, db)
+                        
+                        matches_found = True
+                        matched_events.append({
+                            'event_id': event_id,
+                            'event_name': event_name,
+                            'cluster_id': cluster_id,
+                            'confidence': confidence,
+                            'total_images': total_images
+                        })
+                
+                except Exception as e:
+                    logger.error(f"Error processing event {event_id}: {e}")
+                    continue
+            
+            if not matches_found:
+                await update.message.reply_text(
+                    'Sorry, I couldn\'t find any matches for your face in our database. '
+                    'Please try again with a clearer selfie, or you might not be in our system yet.'
+                )
+            
+            # Save user data
+            await self._save_user_data(update, context, matched_events)
+            db.close()
+            
+        except Exception as e:
+            logger.error(f"Error processing request for user {user_id}: {e})")
+            await update.message.reply_text(
+                "Sorry, there was an unexpected error. Please try again later."
+            )
+        # The conversation will be ended by _end_conversation in _process_when_ready
+        # return ConversationHandler.END
+    
+    async def _send_matched_images(self, update: Update, context: CallbackContext, event_id, cluster_id, db):
+        """Send matched images with rate limiting"""
+        cursor = db.cursor()
+        
+        # Get face crops for this cluster
+        face_crops = cursor.execute(
+            "SELECT file_path, image_id FROM face_crops WHERE cluster_id = ? ORDER BY id",
+            (cluster_id,)
+        ).fetchall()
+        
+        if not face_crops:
+            await update.message.reply_text('No images found for this match.')
+            return
+        
+        total_images = len(face_crops)
+        await update.message.reply_text(f'Sending {total_images} photos...')
+        
+        sent_count = 0
+        error_count = 0
+        
+        for i, face_crop in enumerate(face_crops):
+            try:
+                image_id = face_crop['image_id']
+                original_image = cursor.execute(
+                    "SELECT file_path FROM images WHERE id = ?", (image_id,)
+                ).fetchone()
+                
+                if original_image:
+                    file_path = os.path.join('static', original_image['file_path'])
+                    if os.path.exists(file_path):
+                        success = await self._send_single_image(update, context, file_path)
+                        if success:
+                            sent_count += 1
+                        else:
+                            error_count += 1
+                    else:
+                        error_count += 1
+                
+                # No rate limiting here to send images faster to the current user.
+                
+                # Progress update every 10 images
+                if (i + 1) % 10 == 0:
+                    remaining = len(face_crops) - (i + 1)
+                    await update.message.reply_text(f"Progress: {i + 1}/{total_images} sent, {remaining} remaining...")
+                
+            except Exception as e:
+                logger.error(f"Error sending image {image_id}: {e}")
+                error_count += 1
+        
+        # Final summary
+        summary = f'Completed! Sent {sent_count}/{total_images} photos.'
+        if error_count > 0:
+            summary += f' ({error_count} failed)'
+        await update.message.reply_text(summary)
+    
+    async def _send_single_image(self, update: Update, context: CallbackContext, file_path, retries=3, delay=2):
+        """Send single image with error handling and retry mechanism"""
+        for i in range(retries):
+            try:
+                # Check file size
+                file_size = os.path.getsize(file_path)
+                max_size = 10 * 1024 * 1024  # 10MB
+                
+                if file_size > max_size:
+                    success = await self._send_compressed_image(update, context, file_path)
+                else:
+                    # Send original image
+                    with open(file_path, 'rb') as photo_file:
+                        await context.bot.send_photo(
+                            chat_id=update.effective_chat.id,
+                            photo=photo_file
+                        )
+                    success = True
+                
+                if success:
+                    return True
+                
+            except Exception as e:
+                logger.error(f"Attempt {i+1}/{retries}: Error sending image {file_path}: {e}")
+                if i < retries - 1:
+                    await asyncio.sleep(delay * (2 ** i)) # Exponential backoff
+                else:
+                    return False
+        return False
+    
+    async def _send_compressed_image(self, update: Update, context: CallbackContext, file_path):
+        """Send compressed version of large images"""
+        try:
+            from PIL import Image
+            import io
+            
+            with Image.open(file_path) as img:
+                # Ensure image is in RGB mode for JPEG compression
+                if img.mode not in ('RGB', 'RGBA'):
+                    img = img.convert('RGB')
+                elif img.mode == 'RGBA':
+                    # Convert RGBA to RGB, filling transparency with white
+                    background = Image.new('RGB', img.size, (255, 255, 255))
+                    background.paste(img, mask=img.split()[3]) # 3 is the alpha channel
+                    img = background
+
+                # Resize if dimensions are too large, maintaining aspect ratio
+                max_dim = 1280 # Telegram's recommended max dimension for photos
+                width, height = img.size
+                if width > max_dim or height > max_dim:
+                    # Calculate new dimensions while maintaining aspect ratio
+                    aspect_ratio = width / height
+                    if width > height:
+                        new_width = max_dim
+                        new_height = int(new_width / aspect_ratio)
+                    else:
+                        new_height = max_dim
+                        new_width = int(new_height * aspect_ratio)
+                    img = img.resize((new_width, new_height), Image.LANCZOS)
+                
+                # Compress to buffer with a target quality and check size
+                buffer = io.BytesIO()
+                quality = 85 # Start with a good quality
+                max_file_size = 10 * 1024 * 1024 # 10MB, Telegram's limit
+
+                # Try to compress until file size is acceptable or quality is too low
+                while True:
+                    buffer.seek(0)
+                    buffer.truncate()
+                    img.save(buffer, format='JPEG', quality=quality, optimize=True)
+                    if buffer.tell() <= max_file_size or quality <= 30:
+                        break
+                    quality -= 5 # Reduce quality if file is still too large
+                buffer.seek(0)
+                
+                await context.bot.send_photo(
+                    chat_id=update.effective_chat.id,
+                    photo=buffer
+                )
+                return True
+                
+        except Exception as e:
+            logger.error(f"Error compressing image {file_path}: {e}")
+            return False
+    
+    def _log_telegram_access(self, telegram_user_id, event_id, cluster_id, db):
+        """Log access with error handling"""
+        try:
+            cursor = db.cursor()
+            cursor.execute(
+                'INSERT INTO access_logs (user_id, event_id, cluster_id, access_time, ip_address, access_method) VALUES (?, ?, ?, ?, ?, ?)',
+                (telegram_user_id, event_id, cluster_id, datetime.now().isoformat(), 'telegram', 'telegram_bot')
+            )
+            db.commit()
+        except Exception as e:
+            logger.error(f"Error logging access: {e}")
+    
+    async def _save_user_data(self, update: Update, context: CallbackContext, matched_events):
+        """Save user data with error handling"""
+        try:
+            user = update.effective_user
+            user_info = {
+                'user_id': user.id,
+                'first_name': user.first_name,
+                'last_name': user.last_name,
+                'username': user.username,
+                'provided_name': context.user_data.get('name'),
+                'phone_number': context.user_data.get('phone'),
+                'selfie_path': context.user_data.get('selfie_path'),
+                'request_time': datetime.now().isoformat(),
+                'matched_events': matched_events
+            }
+            
+            os.makedirs('user_data', exist_ok=True)
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            filename = f"user_{user.id}_{timestamp}.json"
+            filepath = os.path.join('user_data', filename)
+            
+            with open(filepath, 'w') as f:
+                json.dump(user_info, f, indent=4)
+            
+            logger.info(f"User data saved: {filepath}")
+        except Exception as e:
+            logger.error(f"Error saving user data: {e}")
+    
+    async def check_queue(self, update: Update, context: CallbackContext):
+        """Check queue status"""
+        user_id = update.effective_user.id
+        position = processing_queue.get_position(user_id)
+        
+        if position is None:
+            await update.message.reply_text("You don't have any active requests.")
+        elif position == 0:
+            await update.message.reply_text("Your request is currently being processed!")
+        else:
+            await update.message.reply_text(
+                f"Queue position: {position}\n"
+                f"Estimated wait: {(position-1)*2} minutes"
+            )
+    
+    async def processing(self, update: Update, context: CallbackContext) -> int:
+        """Handle messages during processing"""
+        await update.message.reply_text(
+            'Your request is being processed. Please wait...\n'
+            'Use /queue to check your position.'
+        )
+        return PROCESSING
+    
+    async def cancel(self, update: Update, context: CallbackContext) -> int:
+        """Cancel conversation"""
+        user_id = update.effective_user.id
+        processing_queue.finish_processing(user_id)
+        await update.message.reply_text('Operation cancelled. Send /start to begin again.')
+        return ConversationHandler.END
+    
+    async def error_handler(self, update: Update, context: CallbackContext):
+        """Handle errors"""
+        logger.error(f"Error: {context.error}")
+        
+        if update and update.message:
+            try:
+                await update.message.reply_text(
+                    'Sorry, something went wrong. Please try /start to begin again.'
+                )
+            except Exception as e:
+                logger.error(f"Could not send error message: {e}")
+
+def main():
+    if not TELEGRAM_BOT_TOKEN:
+        logger.error("No TELEGRAM_BOT_TOKEN provided")
+        return
+    
+    bot = FaceSnapBot(TELEGRAM_BOT_TOKEN)
+    logger.info("Starting FaceSnap Bot...")
+    bot.application.run_polling(drop_pending_updates=True)
+
+if __name__ == '__main__':
+    main()
